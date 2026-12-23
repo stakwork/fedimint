@@ -134,11 +134,7 @@ impl ClnRpcService {
             .hook(
                 "htlc_accepted",
                 |plugin: Plugin<Arc<ClnHtlcInterceptor>>, value: serde_json::Value| async move {
-                    let value_string = format!("{}", &value.to_string());
-                    let payload: HtlcAccepted = serde_json::from_value(value).map_err(|e| {
-                        ClnExtensionError::Error(anyhow!("Invalid HtlcAccepted {:?} {}", e, value_string)
-                    )})?;
-                    Ok(plugin.state().intercept_htlc(payload).await)
+                    Ok(plugin.state().htlc_accepted(value).await)
                 },
             )
             // Shutdown the plugin when lightningd is shutting down or when the plugin is stopped
@@ -585,6 +581,18 @@ impl ClnHtlcInterceptor {
         }
     }
 
+    /// The hook always answers with a result. An HTLC it can't read is not one
+    /// for the gateway, so CLN handles it.
+    async fn htlc_accepted(&self, value: serde_json::Value) -> serde_json::Value {
+        match serde_json::from_value(value) {
+            Ok(payload) => self.intercept_htlc(payload).await,
+            Err(e) => {
+                warn!("Not intercepting an htlc: {e}");
+                serde_json::json!({ "result": "continue" })
+            }
+        }
+    }
+
     async fn intercept_htlc(&self, payload: HtlcAccepted) -> serde_json::Value {
         info!(?payload, "Intercepted htlc with payload");
 
@@ -800,6 +808,31 @@ mod tests {
         });
         settle.unwrap();
         assert_eq!(answer.await.unwrap(), settled());
+    }
+
+    #[tokio::test]
+    async fn an_htlc_it_cannot_read_is_left_to_cln() {
+        let (service, mut htlcs) = plugin().await;
+        let htlc = serde_json::json!({
+            "htlc": {
+                "amount_msat": 50_001_000,
+                "cltv_expiry": 840_040,
+                "cltv_expiry_relative": 40,
+                "payment_hash": "11".repeat(32),
+                "short_channel_id": "103x1x0",
+                "id": 1,
+            },
+            "onion": { "payload": "00", "next_onion": "00" },
+        });
+
+        for value in [htlc, serde_json::json!({}), serde_json::Value::Null] {
+            assert_eq!(
+                service.interceptor.htlc_accepted(value).await,
+                serde_json::json!({ "result": "continue" })
+            );
+        }
+        assert!(htlcs.next().now_or_never().is_none());
+        assert!(service.interceptor.outcomes.lock().await.is_empty());
     }
 
     #[tokio::test]
