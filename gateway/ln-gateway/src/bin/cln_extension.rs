@@ -36,7 +36,11 @@ use tonic::transport::Server;
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 
-const MAX_HTLC_PROCESSING_DURATION: Duration = Duration::MAX;
+/// How long the gateway has to answer an intercepted HTLC. It answers within
+/// seconds, so after this it has lost the HTLC (it restarted, or its connection
+/// dropped). CLN would hold it until its CLTV expiry, when the peer can force
+/// close the channel.
+const MAX_HTLC_PROCESSING_DURATION: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(version)]
@@ -82,7 +86,8 @@ struct Htlc {
     amount_msat: Amount,
     // TODO: use these to validate we can actually redeem the HTLC in time
     cltv_expiry: u32,
-    cltv_expiry_relative: u32,
+    // `cltv_expiry` minus the block height: negative once it has expired
+    cltv_expiry_relative: i32,
     payment_hash: bitcoin_hashes::sha256::Hash,
     // The short channel id of the incoming channel
     short_channel_id: String,
@@ -453,18 +458,20 @@ impl GatewayLightning for ClnRpcService {
                     let assert_pk: Result<[u8; 32], TryFromSliceError> =
                         preimage.as_slice().try_into();
                     if let Ok(pk) = assert_pk {
-                        serde_json::json!({ "result": "resolve", "payment_key": pk.encode_hex::<String>() })
+                        Some(
+                            serde_json::json!({ "result": "resolve", "payment_key": pk.encode_hex::<String>() }),
+                        )
                     } else {
-                        htlc_processing_failure()
+                        None
                     }
                 }
                 Some(Action::Cancel(Cancel { reason: _ })) => {
                     // TODO: Translate the reason into a BOLT 4 failure message
                     // See: https://github.com/lightning/bolts/blob/master/04-onion-routing.md#failure-messages
-                    htlc_processing_failure()
+                    None
                 }
                 Some(Action::Forward(Forward {})) => {
-                    serde_json::json!({ "result": "continue" })
+                    Some(serde_json::json!({ "result": "continue" }))
                 }
                 None => {
                     error!(
@@ -532,19 +539,25 @@ fn scid_to_u64(scid: ShortChannelId) -> u64 {
 }
 
 // BOLT 4: https://github.com/lightning/bolts/blob/master/04-onion-routing.md#failure-messages
-// 16399 error code reports unknown payment details.
+// `incorrect_or_unknown_payment_details`: 0x400f, the amount (u64) and the
+// block height (u32), as hex.
 //
 // TODO: We should probably use a more specific error code based on htlc
 // processing fail reason
-fn htlc_processing_failure() -> serde_json::Value {
+fn htlc_processing_failure(htlc: &Htlc) -> serde_json::Value {
+    let height = htlc
+        .cltv_expiry
+        .wrapping_sub(htlc.cltv_expiry_relative as u32);
     serde_json::json!({
         "result": "fail",
-        "failure_message": "1639"
+        "failure_message": format!("400f{:016x}{:08x}", htlc.amount_msat.msats, height)
     })
 }
 
 type HtlcInterceptionSender = mpsc::Sender<Result<InterceptHtlcRequest, Status>>;
-type HtlcOutcomeSender = oneshot::Sender<serde_json::Value>;
+/// What to answer CLN, or `None` to fail the HTLC
+type HtlcOutcome = Option<serde_json::Value>;
+type HtlcOutcomeSender = oneshot::Sender<HtlcOutcome>;
 
 /// Functional structure to filter intercepted HTLCs into subscription streams.
 /// Used as a CLN plugin
@@ -604,48 +617,20 @@ impl ClnHtlcInterceptor {
                 };
 
             let next_onion = hex::decode(payload.onion.next_onion).unwrap_or(Vec::new());
-            let htlc_ret = match sender
-                .send(Ok(InterceptHtlcRequest {
-                    payment_hash: payment_hash.clone(),
-                    incoming_amount_msat: payload.htlc.amount_msat.msats,
-                    outgoing_amount_msat: payload.onion.forward_msat.msats,
-                    incoming_expiry: htlc_expiry,
-                    short_channel_id,
-                    incoming_chan_id,
-                    htlc_id: payload.htlc.id,
-                    next_onion,
-                }))
-                .await
-            {
-                Ok(_) => {
-                    // Open a channel to receive the outcome of the HTLC processing
-                    let (sender, receiver) = oneshot::channel::<serde_json::Value>();
-                    self.outcomes
-                        .lock()
-                        .await
-                        .insert((incoming_chan_id, payload.htlc.id), sender);
-
-                    // If the gateway does not respond within the HTLC expiry,
-                    // Automatically respond with a failure message.
-                    tokio::time::timeout(MAX_HTLC_PROCESSING_DURATION, async {
-                        receiver.await.unwrap_or_else(|e| {
-                            error!("Failed to receive outcome of intercepted htlc: {e:?}");
-                            htlc_processing_failure()
-                        })
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        error!("await_htlc_processing error {e:?}");
-                        htlc_processing_failure()
-                    })
-                }
-                Err(e) => {
-                    error!("Failed to send htlc to subscription: {e:?}");
-                    htlc_processing_failure()
-                }
+            let request = InterceptHtlcRequest {
+                payment_hash,
+                incoming_amount_msat: payload.htlc.amount_msat.msats,
+                outgoing_amount_msat: payload.onion.forward_msat.msats,
+                incoming_expiry: htlc_expiry,
+                short_channel_id,
+                incoming_chan_id,
+                htlc_id: payload.htlc.id,
+                next_onion,
             };
-
-            return htlc_ret;
+            return self
+                .await_outcome(sender, request)
+                .await
+                .unwrap_or_else(|| htlc_processing_failure(&payload.htlc));
         }
 
         // We have no subscription for this HTLC.
@@ -653,5 +638,175 @@ impl ClnHtlcInterceptor {
         serde_json::json!({ "result": "continue" })
     }
 
+    /// Hands an HTLC to the gateway and waits for its answer.
+    async fn await_outcome(
+        &self,
+        sender: HtlcInterceptionSender,
+        request: InterceptHtlcRequest,
+    ) -> HtlcOutcome {
+        let htlc = (request.incoming_chan_id, request.htlc_id);
+        let (outcome_sender, mut outcome) = oneshot::channel();
+        // Before the HTLC is sent: the gateway can answer it at once
+        self.outcomes.lock().await.insert(htlc, outcome_sender);
+
+        // Sending counts too: it waits while the stream is full
+        let answered = tokio::time::timeout(MAX_HTLC_PROCESSING_DURATION, async {
+            if let Err(e) = sender.send(Ok(request)).await {
+                error!("Failed to send htlc to subscription: {e:?}");
+                self.outcomes.lock().await.remove(&htlc);
+                return None;
+            }
+            (&mut outcome).await.unwrap_or_else(|e| {
+                error!("Failed to receive outcome of intercepted htlc: {e:?}");
+                None
+            })
+        })
+        .await;
+
+        match answered {
+            Ok(outcome) => outcome,
+            // Without its sender a later answer is refused
+            Err(_) if self.outcomes.lock().await.remove(&htlc).is_some() => {
+                error!(?htlc, "The gateway did not answer an intercepted htlc");
+                None
+            }
+            // An answer was accepted just now. The gateway may have credited
+            // the payment for it, so CLN has to get it.
+            Err(_) => outcome.await.unwrap_or(None),
+        }
+    }
+
     // TODO: Add a method to remove a HTLC subscriber
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use tokio::task::JoinHandle;
+    use tokio::time::{sleep, Instant};
+    use tokio_stream::StreamExt;
+
+    use super::*;
+
+    type Htlcs = ReceiverStream<Result<InterceptHtlcRequest, Status>>;
+
+    /// The plugin, and the stream a gateway listens on.
+    async fn plugin() -> (ClnRpcService, Htlcs) {
+        let service = ClnRpcService {
+            socket: PathBuf::new(),
+            interceptor: Arc::new(ClnHtlcInterceptor::new()),
+            task_group: TaskGroup::new(),
+        };
+        let htlcs = service
+            .route_htlcs(tonic::Request::new(EmptyRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        (service, htlcs)
+    }
+
+    /// CLN hands the plugin an HTLC. Returns what the plugin will answer.
+    fn intercept(service: &ClnRpcService, id: u64) -> JoinHandle<serde_json::Value> {
+        let htlc = serde_json::from_value(serde_json::json!({
+            "htlc": {
+                "amount_msat": 50_001_000,
+                "cltv_expiry": 840_040,
+                "cltv_expiry_relative": 40,
+                "payment_hash": "11".repeat(32),
+                "short_channel_id": "103x1x0",
+                "id": id,
+            },
+            "onion": {
+                "short_channel_id": "1x2x3",
+                "forward_msat": 50_000_000,
+                "next_onion": "00",
+            },
+        }))
+        .unwrap();
+        let interceptor = service.interceptor.clone();
+        tokio::spawn(async move { interceptor.intercept_htlc(htlc).await })
+    }
+
+    async fn settle(service: &ClnRpcService, htlc_id: u64) -> Result<(), Status> {
+        service
+            .complete_htlc(tonic::Request::new(InterceptHtlcResponse {
+                incoming_chan_id: scid_to_u64("103x1x0".parse().unwrap()),
+                htlc_id,
+                action: Some(Action::Settle(Settle {
+                    preimage: vec![7; 32],
+                })),
+            }))
+            .await
+            .map(|_| ())
+    }
+
+    fn settled() -> serde_json::Value {
+        serde_json::json!({ "result": "resolve", "payment_key": "07".repeat(32) })
+    }
+
+    /// PERM|15, 50001000 msat, block 840000
+    fn failed() -> serde_json::Value {
+        serde_json::json!({
+            "result": "fail",
+            "failure_message": "400f0000000002faf468000cd140",
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_htlc_fails_after_the_limit() {
+        // The gateway reads nothing. The stream holds 100, so the last one
+        // can't even be sent.
+        let (service, _htlcs) = plugin().await;
+        let start = Instant::now();
+        let answers: Vec<_> = (0..=100).map(|id| intercept(&service, id)).collect();
+
+        for answer in answers {
+            assert_eq!(answer.await.unwrap(), failed());
+        }
+        assert_eq!(start.elapsed().as_secs(), 60);
+        assert!(service.interceptor.outcomes.lock().await.is_empty());
+        for id in 0..=100 {
+            settle(&service, id).await.expect_err("a late answer");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_htlc_can_be_answered_as_soon_as_it_is_sent() {
+        let (service, mut htlcs) = plugin().await;
+
+        // While the plugin can't register the HTLC, the gateway doesn't see it
+        let outcomes = service.interceptor.outcomes.lock().await;
+        let answer = intercept(&service, 1);
+        sleep(Duration::from_secs(1)).await;
+        assert!(htlcs.next().now_or_never().is_none());
+        drop(outcomes);
+
+        let htlc = htlcs.next().await.unwrap().unwrap();
+        settle(&service, htlc.htlc_id).await.unwrap();
+        assert_eq!(answer.await.unwrap(), settled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_accepted_at_the_limit_reaches_cln() {
+        let (service, mut htlcs) = plugin().await;
+        let answer = intercept(&service, 1);
+        htlcs.next().await.unwrap().unwrap();
+
+        // The answer is waiting for the lock when the limit passes
+        let outcomes = service.interceptor.outcomes.lock().await;
+        let (settle, ()) = tokio::join!(settle(&service, 1), async {
+            sleep(MAX_HTLC_PROCESSING_DURATION * 2).await;
+            drop(outcomes);
+        });
+        settle.unwrap();
+        assert_eq!(answer.await.unwrap(), settled());
+    }
+
+    #[tokio::test]
+    async fn an_htlc_fails_at_once_when_the_gateway_is_gone() {
+        let (service, htlcs) = plugin().await;
+        drop(htlcs);
+        assert_eq!(intercept(&service, 1).await.unwrap(), failed());
+        assert!(service.interceptor.outcomes.lock().await.is_empty());
+    }
 }

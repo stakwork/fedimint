@@ -88,6 +88,7 @@ fedimint-testing = { path = "../../fedimint-testing" }
 lightning = "0.0.118"
 threshold_crypto = { workspace = true }
 assert_matches = { workspace = true }
+tokio = { version = "1.36", features = ["test-util"] }
 
 [build-dependencies]
 fedimint-build = { version = "=0.4.0-alpha", path = "../../fedimint-build" }
